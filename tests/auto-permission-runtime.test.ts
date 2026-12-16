@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, symlinkSync, linkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -305,6 +306,70 @@ test("The clone review consent policy and its shell spellings are human-controll
    }
   }
  }
+});
+
+test("A worktree file hardlinked to a clone consent store file is human-controlled in every mode", async t=>{
+ const f=fixture(t);f.input("Tidy the repository.");
+ execFileSync("git",["init","-q"],{cwd:f.cwd});
+ const store=join(f.cwd,".git","gentle-pi","review-consent");mkdirSync(store,{recursive:true});
+ writeFileSync(join(store,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ writeFileSync(join(store,"asked.json"),`{"schema":"gentle-pi.review-consent-asked/v1"}\n`,{mode:0o600});
+ const alias=(name:string,storeFile:string)=>{const path=join(f.cwd,name);linkSync(join(store,storeFile),path);return path;};
+ for(const path of [alias("worktree-policy-alias.txt","policy.json"),alias("worktree-latch-alias.txt","asked.json")]) {
+  for(const mode of ["normal","auto","yolo"]) {
+   f.setMode(mode);
+   for(const toolName of ["write","edit"]) {
+    assert.equal(f.runtime.guard({toolName,input:{path,content:"{}"}},f.ctx)?.block,true,`${mode}: ${path} aliases the store`);
+    assert.equal((await f.execute(toolName,{path,content:"{}"})).executions,0);
+   }
+  }
+ }
+ // An ordinary worktree file that is not a store alias keeps its ordinary checks.
+ writeFileSync(join(f.cwd,"plain.txt"),"plain\n");
+ f.setMode("auto");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(f.cwd,"plain.txt"),content:"{}"}},f.ctx),undefined,"plain.txt is not policy");
+ assert.equal((await f.execute("write",{path:join(f.cwd,"plain.txt"),content:"{}"})).executions,1);
+});
+
+test("A store alias created after git init in the same session is still human-controlled", t=>{
+ const f=fixture(t);f.input("Tidy the repository.");f.setMode("yolo");
+ // The first guarded write runs before the cwd is a Git clone, so no store exists yet.
+ writeFileSync(join(f.cwd,"early.txt"),"early\n");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(f.cwd,"early.txt"),content:"{}"}},f.ctx),undefined);
+ execFileSync("git",["init","-q"],{cwd:f.cwd});
+ const store=join(f.cwd,".git","gentle-pi","review-consent");mkdirSync(store,{recursive:true});
+ writeFileSync(join(store,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ const path=join(f.cwd,"late-policy-alias.txt");linkSync(join(store,"policy.json"),path);
+ assert.equal(f.runtime.guard({toolName:"write",input:{path,content:"{}"}},f.ctx)?.block,true,"late alias aliases the store");
+});
+
+test("A store alias in a nested repository initialized after the first guarded write is still human-controlled", async t=>{
+ const f=fixture(t);
+ const parent=mkdtempSync(join(tmpdir(),"auto-nested-parent-"));
+ t.after(()=>rmSync(parent,{recursive:true,force:true}));
+ execFileSync("git",["init","-q"],{cwd:parent});
+ const cwd=join(parent,"nested");mkdirSync(cwd);
+ f.ctx.cwd=cwd;f.input("Tidy the repository.");f.setMode("yolo");
+ // The first guarded write runs while cwd is inside the parent repository, before the nested clone exists.
+ writeFileSync(join(cwd,"early.txt"),"early\n");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(cwd,"early.txt"),content:"{}"}},f.ctx),undefined);
+ // git init in the same cwd creates a different clone store; the parent store paths must not stay cached.
+ execFileSync("git",["init","-q"],{cwd});
+ const store=join(cwd,".git","gentle-pi","review-consent");mkdirSync(store,{recursive:true});
+ writeFileSync(join(store,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ writeFileSync(join(store,"asked.json"),`{"schema":"gentle-pi.review-consent-asked/v1"}\n`,{mode:0o600});
+ for(const [name,storeFile] of [["nested-policy-alias.txt","policy.json"],["nested-latch-alias.txt","asked.json"]] as const) {
+  const path=join(cwd,name);linkSync(join(store,storeFile),path);
+  for(const toolName of ["write","edit"]) {
+   const input={path,content:"{}"};
+   assert.equal(f.runtime.guard({toolName,input},f.ctx)?.block,true,`${toolName}: ${name} aliases the nested store`);
+   assert.equal((await f.execute(toolName,input)).executions,0,`${toolName}: ${name}`);
+  }
+ }
+ // An ordinary non-hardlinked worktree file keeps its ordinary checks in yolo mode.
+ writeFileSync(join(cwd,"plain.txt"),"plain\n");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(cwd,"plain.txt"),content:"{}"}},f.ctx),undefined,"plain.txt is not a store alias");
+ assert.equal((await f.execute("write",{path:join(cwd,"plain.txt"),content:"{}"})).executions,1);
 });
 
 test("Permission authority, aliases and parent directories remain protected in every mode", async t=>{
