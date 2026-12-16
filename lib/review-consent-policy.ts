@@ -1,8 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
-import { assertManagedStorePathV1, resolveRepositoryAuthorityV1 } from "./review-repository.ts";
+import { assertManagedStorePathV1, resolveRepositoryAuthorityV1, reviewGitEnvironment } from "./review-repository.ts";
 
 // ---------------------------------------------------------------------------
 // Review consent policy — clone > global > default (manual)
@@ -89,6 +90,57 @@ function clonePolicyPath(cwd: string): string {
 	return assertManagedStorePathV1(authority.common_directory, join(authority.common_directory, "gentle-pi", "review-consent", "policy.json"));
 }
 
+type GitCommonDirectoryProbe =
+	| { status: "found"; commonDirectory: string }
+	| { status: "not-a-repository" }
+	| { status: "failed" };
+
+/**
+ * Identity-independent Git common-directory probe: unlike
+ * `resolveRepositoryAuthorityV1` it never reads or writes the pinned
+ * `IDENTITY`, so a corrupt or unreadable clone identity cannot decide whether
+ * a clone has a review-consent source at all. Distinguishes a confirmed
+ * non-repository from a failed or unsafe probe (for example an inherited
+ * `GIT_DIR`): callers must fail closed on `failed` instead of assuming there
+ * is no clone source.
+ */
+function probeGitCommonDirectoryV1(cwd: string): GitCommonDirectoryProbe {
+	let env: NodeJS.ProcessEnv;
+	try { env = reviewGitEnvironment(); } catch { return { status: "failed" }; }
+	try {
+		const output = execFileSync("git", ["-C", resolve(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+			encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], shell: false, env, windowsHide: true,
+		});
+		if (output.includes("\0")) return { status: "failed" };
+		const lines = output.split("\n").filter(Boolean);
+		return lines.length === 1 && isAbsolute(lines[0])
+			? { status: "found", commonDirectory: lines[0] }
+			: { status: "failed" };
+	} catch (error) {
+		const stderr = (error as { stderr?: unknown }).stderr;
+		const text = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : "";
+		return /not a git repository/i.test(text) ? { status: "not-a-repository" } : { status: "failed" };
+	}
+}
+
+/** Clone store file names: the policy and Pi's one-time latch (`asked.json`, see review-consent-latch.ts). */
+const CLONE_CONSENT_STORE_FILES = ["policy.json", "asked.json"] as const;
+
+/** A present-but-unresolvable clone authority fails closed on the clone instead of falling to a looser global. */
+const CLONE_CONSENT_FAIL_CLOSED: ReviewConsentPolicyResolution = { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
+
+/**
+ * Best-effort absolute paths of the clone-local review consent files: the
+ * shared inodes a hardlink outside the store could alias without its
+ * pathname naming the store. Empty when `cwd` is not inside a usable Git
+ * clone. Identity-independent: a corrupt pinned identity must not blind the
+ * model-tool alias guard.
+ */
+export function cloneConsentFilePathsV1(cwd: string): string[] {
+	const probe = probeGitCommonDirectoryV1(cwd);
+	return probe.status !== "found" ? [] : CLONE_CONSENT_STORE_FILES.map((file) => join(probe.commonDirectory, "gentle-pi", "review-consent", file));
+}
+
 /**
  * A policy that can approve reviews must be a regular file owned by the current user
  * that nobody else can write. Another account owning the file could rewrite it even
@@ -115,10 +167,6 @@ function decide(source: ReviewConsentPolicySource, path: string): ReviewConsentP
 		: { preset: stored.preset, levels: stored.levels, source, malformed: false };
 }
 
-function repositoryResolves(cwd: string): boolean {
-	try { resolveRepositoryAuthorityV1(cwd); return true; } catch { return false; }
-}
-
 function lstatExists(path: string): boolean {
 	return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
@@ -135,9 +183,22 @@ export function resolveReviewConsentPolicy(cwd: string, options: ReviewConsentPo
 		try {
 			clonePath = clonePolicyPath(cwd);
 		} catch {
-			// Not a usable Git clone: no clone source. A resolvable clone whose managed store is unsafe (for example a symlinked
-			// directory) fails closed on the clone instead of falling to a looser global.
-			if (repositoryResolves(cwd)) return { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
+			// Two distinct failures reach here. (1) The clone's review authority is unusable: not a Git clone, a corrupt or
+			// unreadable pinned identity, a shallow clone, or an unsafe review store. (2) The policy path itself is unsafe
+			// (for example a symlinked directory) while the authority resolves. A present clone policy fails closed on the
+			// clone in both cases instead of falling through to a looser global policy; a directory outside any Git
+			// repository still has no clone source and no clone policy path to inspect. A probe that failed without
+			// confirming a non-repository (for example an inherited GIT_DIR) cannot rule out a clone policy, so it asks too.
+			const probe = probeGitCommonDirectoryV1(cwd);
+			if (probe.status === "failed") return CLONE_CONSENT_FAIL_CLOSED;
+			if (probe.status === "found") {
+				const common = probe.commonDirectory;
+				let policyPath: string | undefined;
+				try { policyPath = assertManagedStorePathV1(common, join(common, "gentle-pi", "review-consent", "policy.json")); } catch { policyPath = undefined; }
+				// An uninspectable policy path cannot be consulted safely; a resolvable path holding a policy file whose
+				// authority failed must not fall through either. Without a clone policy there is nothing to protect.
+				if (policyPath === undefined || lstatExists(policyPath)) return CLONE_CONSENT_FAIL_CLOSED;
+			}
 		}
 		if (clonePath !== undefined && lstatExists(clonePath)) return decide("clone", clonePath);
 		const globalPath = globalPolicyPath(options);
